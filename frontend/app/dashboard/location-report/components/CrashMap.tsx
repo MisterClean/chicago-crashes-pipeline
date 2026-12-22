@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Map, { Layer, Marker, NavigationControl, Popup, Source, type MapLayerMouseEvent, type MapRef } from "react-map-gl/maplibre";
-import { setWorkerUrl, type DataDrivenPropertyValueSpecification, type ExpressionSpecification } from "maplibre-gl";
+import { setWorkerUrl, type DataDrivenPropertyValueSpecification, type ExpressionSpecification, type LayerSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { bbox } from "@turf/turf";
 import type { CrashFeature, HexCell, LocationReportResponse } from "@/lib/api";
@@ -24,6 +24,14 @@ const METRICS: { id: Metric; label: string; legend: string }[] = [
   { id: "walk_bike", label: "Walking and biking", legend: "Crashes involving someone walking or biking per hexagon" },
   { id: "crashes", label: "All crashes", legend: "Crashes per hexagon" },
 ];
+const OUR_SOURCES = new Set(["outside", "places", "hexes", "selection", "crashes", "draft"]);
+
+/** Basemaps mix a few labels in among the roads; draw above every road but below the labels on top. */
+function firstTopLabel(layers: LayerSpecification[]): string | undefined {
+  const base = layers.filter((layer) => !("source" in layer) || !OUR_SOURCES.has(String(layer.source)));
+  return base.slice(base.findLastIndex((layer) => layer.type !== "symbol") + 1)[0]?.id;
+}
+
 const EMPTY: GeoJSON.FeatureCollection = { type: "FeatureCollection", features: [] };
 const FEW_CELLS = 14;
 
@@ -87,7 +95,9 @@ export function CrashMap({ area, geometry, outlines, placeType, report, stale, f
     if (!ready || !shape) return;
     const [west, south, east, north] = bbox(shape);
     if ([west, south, east, north].every(Number.isFinite)) {
-      map.current?.fitBounds([[west, south], [east, north]], { padding: 36, duration: 700, maxZoom: 17 });
+      // On a phone the legend spans the map, so keep the area above it.
+      const narrow = (map.current?.getContainer().clientWidth ?? 0) < 500;
+      map.current?.fitBounds([[west, south], [east, north]], { padding: { top: 36, left: 36, right: 36, bottom: narrow ? 160 : 36 }, duration: 700, maxZoom: 17 });
     }
   }, [shape, ready]);
 
@@ -166,7 +176,7 @@ export function CrashMap({ area, geometry, outlines, placeType, report, stale, f
           cursor={drawing || placing ? "crosshair" : hover ? "pointer" : "grab"}
           interactiveLayerIds={drawing || placing ? [] : ["crash-points", "hexes", "places-hit"]}
           onLoad={() => setReady(true)}
-          onStyleData={(event) => setLabelLayer(event.target.getStyle()?.layers?.find((layer) => layer.type === "symbol")?.id)}
+          onStyleData={(event) => setLabelLayer(firstTopLabel(event.target.getStyle()?.layers ?? []))}
           onZoom={(event) => setZoom(event.viewState.zoom)}
           onMouseMove={(event) => { if (!drawing && !placing) setHover(read(event, cells)); }}
           onMouseLeave={() => setHover(null)}
