@@ -272,6 +272,9 @@ async fn dispatch(
     if let ["places", "types", kind, "items", rest @ ..] = segments.as_slice() {
         validate_place(kind, rest.first().copied())?;
     }
+    if let ["places", "types", kind, "outlines" | "comparison"] = segments.as_slice() {
+        validate_place(kind, None)?;
+    }
     if method == Method::POST && path == "/dashboard/location-report/export" {
         return Err(ApiError(
             StatusCode::GONE,
@@ -411,6 +414,9 @@ async fn dispatch(
             "/dashboard/crashes/by-cause" => {
                 number(&query, "limit", 10, 50)?;
             }
+            _ if path.starts_with("/places/types/") && path.ends_with("/comparison") => {
+                queries::validate_comparison_dates(&dates).map_err(ApiError::bad)?;
+            }
             _ => {}
         }
     }
@@ -490,6 +496,7 @@ fn cacheable(method: &Method, path: &str) -> bool {
             | "/dashboard/crashes/geojson"
             | "/dashboard/crashes/by-hour"
             | "/dashboard/crashes/by-cause"
+            | "/dashboard/coverage"
     ) {
         return true;
     }
@@ -502,6 +509,7 @@ fn cacheable(method: &Method, path: &str) -> bool {
         ["places", "types"]
             | ["places", "types", _, "items"]
             | ["places", "types", _, "items", _, "geometry"]
+            | ["places", "types", _, "outlines" | "comparison"]
     )
 }
 
@@ -647,7 +655,10 @@ fn execute(
             ["dashboard", "crashes", "by-cause"] => {
                 queries::crashes_by_cause(db, dates, number(query, "limit", 10, 50)?)
             }
+            ["dashboard", "coverage"] => queries::coverage(db),
             ["places", "types"] => queries::place_types(db),
+            ["places", "types", kind, "outlines"] => queries::place_outlines(db, kind),
+            ["places", "types", kind, "comparison"] => queries::place_comparison(db, kind, dates),
             ["places", "types", kind, "items"] => queries::places(db, kind),
             ["places", "types", kind, "items", id, "geometry"] => {
                 queries::place_geometry(db, kind, id)

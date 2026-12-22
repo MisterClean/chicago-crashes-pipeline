@@ -1,847 +1,231 @@
 "use client";
-
-import { Suspense, useState, useCallback, useEffect, useRef } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
-import { initialReportDates } from "@/lib/reportDates";
-import { LocationReportMap } from "./components/LocationReportMap";
-import { ReportStats } from "./components/ReportStats";
-import { CausesTable } from "./components/CausesTable";
-import { TimingHeatmap, RoadUserTable } from "./components/ReportPatterns";
-import { TrendSparklines } from "./components/TrendSparklines";
 import {
-  fetchLocationReport,
-  exportLocationReport,
-  fetchPlaceTypes,
-  fetchPlaceItems,
-  fetchPlaceGeometry,
-  type LocationReportResponse,
-  type LocationReportRequest,
-  type LocationReportDataset,
-  type PlaceType,
-  type PlaceItem,
+  fetchCoverage, fetchLocationReport, fetchPlaceGeometry, fetchPlaceItems, fetchPlaceOutlines, fetchPlaceTypes,
+  type LocationReportRequest, type LocationReportResponse, type PlaceItem, type PlaceType,
 } from "@/lib/api";
+import { areaFromParams, areaParams, areaRequest, type Area, type LngLat } from "@/lib/area";
+import { usableBaseline } from "@/lib/compare";
+import { centerName, num, placeName } from "@/lib/format";
+import { isPreset, presetPeriod, type Period } from "@/lib/periods";
+import { initialReportDates } from "@/lib/reportDates";
+import { Actions } from "./components/Actions";
+import { Controls } from "./components/Controls";
+import { Costs } from "./components/Costs";
+import type { Focus } from "./components/CrashMap";
+import { Headline } from "./components/Headline";
+import { HotSpots } from "./components/HotSpots";
+import { How } from "./components/How";
+import { Method } from "./components/Method";
+import { Peers } from "./components/Peers";
+import { SeriousCrashes } from "./components/SeriousCrashes";
+import { Trend } from "./components/Trend";
+import { Section } from "./components/ui";
+import { When } from "./components/When";
+import { Who } from "./components/Who";
 
-type SelectionMode = "radius" | "polygon" | "place";
+const CrashMap = dynamic(() => import("./components/CrashMap").then((m) => m.CrashMap), {
+  ssr: false, loading: () => <div className="h-[68vh] max-h-[680px] min-h-[420px] rounded border border-rule bg-panel" />,
+});
 
-// Slider range constants (logarithmic scale for better UX)
-const MIN_RADIUS = 25; // 25 feet minimum
-const MAX_RADIUS = 10560; // 2 miles maximum
+// The Loop community area on the original installation.
+const DEFAULT_AREA: Extract<Area, { kind: "place" }> = { kind: "place", type: "layer:4", id: "259" };
 
-// Convert slider position (0-100) to radius using logarithmic scale
-function sliderToRadius(sliderValue: number): number {
-  const minLog = Math.log(MIN_RADIUS);
-  const maxLog = Math.log(MAX_RADIUS);
-  const scale = (maxLog - minLog) / 100;
-  return Math.round(Math.exp(minLog + scale * sliderValue));
-}
-
-// Convert radius to slider position (0-100)
-function radiusToSlider(radius: number): number {
-  const minLog = Math.log(MIN_RADIUS);
-  const maxLog = Math.log(MAX_RADIUS);
-  const scale = (maxLog - minLog) / 100;
-  return (Math.log(radius) - minLog) / scale;
-}
-
-// Format radius for display (always in feet for consistency)
-function formatRadius(feet: number): string {
-  return `${feet.toLocaleString()} ft`;
-}
-
-// Calculate default dates (last 1 year)
-function getDefaultDates() {
-  const end = new Date();
-  const start = new Date();
-  start.setFullYear(start.getFullYear() - 1);
-  return {
-    startDate: start.toISOString().split("T")[0],
-    endDate: end.toISOString().split("T")[0],
-  };
-}
-
-// Default place configuration (LOOP community area)
-const DEFAULT_PLACE_TYPE = "layer:4"; // Community Areas uploaded layer
-const DEFAULT_PLACE_ID = "259"; // LOOP community area feature ID
+interface Shown { report: LocationReportResponse; request: LocationReportRequest; area: Area; period: Period; }
 
 export default function LocationReportPage() {
   return (
-    <Suspense fallback={<p className="p-8 text-gray-600 dark:text-gray-300" role="status">Loading location report…</p>}>
+    <Suspense fallback={<p className="mx-auto max-w-[1320px] px-4 py-10 text-muted sm:px-6" role="status">Loading the crash report…</p>}>
       <LocationReport />
     </Suspense>
   );
 }
 
+function yesterday(): string {
+  const chicago = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date(Date.now() - 86_400_000));
+  return chicago.slice(0, 10);
+}
+
+/** Links may carry a rolling period, exact dates, or nothing. */
+function initialPeriod(params: URLSearchParams, lastDay: string): Period {
+  const preset = params.get("range");
+  if (isPreset(preset)) return presetPeriod(preset, lastDay);
+  const year = presetPeriod("1yr", lastDay);
+  if (!params.has("start_date") && !params.has("end_date")) return year;
+  const { startDate, endDate } = initialReportDates(params, { startDate: year.start, endDate: year.end });
+  return { preset: null, start: startDate, end: endDate };
+}
+
 function LocationReport() {
   const searchParams = useSearchParams();
-  const defaultDates = initialReportDates(searchParams, getDefaultDates());
-  const [selectionMode, setSelectionMode] = useState<SelectionMode>("place");
-  const [report, setReport] = useState<LocationReportResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const params = useRef(new URLSearchParams(searchParams.toString())).current;
+  const [lastDay, setLastDay] = useState<string | null>(null);
+  const [firstDay, setFirstDay] = useState<string | null>(null);
+  const [area, setArea] = useState<Area>(() => areaFromParams(params) ?? DEFAULT_AREA);
+  const [period, setPeriod] = useState<Period | null>(null);
+  const [types, setTypes] = useState<PlaceType[]>([]);
+  const [places, setPlaces] = useState<{ type: string; items: PlaceItem[] } | null>(null);
+  const [outlines, setOutlines] = useState<{ type: string; data: GeoJSON.FeatureCollection } | null>(null);
+  const [geometry, setGeometry] = useState<GeoJSON.Geometry | null>(null);
+  const [shown, setShown] = useState<Shown | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [exportApiKey, setExportApiKey] = useState("");
-  const [exporting, setExporting] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
-  const [showExportOptions, setShowExportOptions] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [focus, setFocus] = useState<Focus | null>(null);
+  const mapSection = useRef<HTMLDivElement>(null);
+  const placeType = area.kind === "place" ? area.type : null;
+  const placeId = area.kind === "place" ? area.id : null;
 
-  // Store the date range used for the current report (so panel doesn't update in real-time)
-  const [reportDateRange, setReportDateRange] = useState<{ start: string; end: string } | null>(null);
-
-  // Date filter state - default to last 1 year
-  const [startDate, setStartDate] = useState(defaultDates.startDate);
-  const [endDate, setEndDate] = useState(defaultDates.endDate);
-  const [activeDatePreset, setActiveDatePreset] = useState<string | null>(defaultDates.preset); // Track active preset
-
-  // Selection state from map
-  const [selectedCenter, setSelectedCenter] = useState<[number, number] | null>(null);
-  const [selectedRadius, setSelectedRadius] = useState<number>(200); // Default 200 feet
-  const [customRadiusInput, setCustomRadiusInput] = useState<string>(""); // For freeform input
-  const [selectedPolygon, setSelectedPolygon] = useState<[number, number][] | null>(null);
-  const [exportDatasets, setExportDatasets] = useState<LocationReportDataset[]>([
-    "crashes",
-    "people",
-    "vehicles",
-    "vision_zero",
-  ]);
-
-  // Place selection state - default to LOOP community area
-  const [placeTypes, setPlaceTypes] = useState<PlaceType[]>([]);
-  const [placeItems, setPlaceItems] = useState<PlaceItem[]>([]);
-  const [selectedPlaceType, setSelectedPlaceType] = useState<string | null>(DEFAULT_PLACE_TYPE);
-  const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(DEFAULT_PLACE_ID);
-  const [selectedPlaceGeometry, setSelectedPlaceGeometry] = useState<GeoJSON.Geometry | null>(null);
-  const [loadingPlaceTypes, setLoadingPlaceTypes] = useState(false);
-  const [loadingPlaceItems, setLoadingPlaceItems] = useState(false);
-
-  const hasAutoLoadedRef = useRef(false);
-  const reportRequestRef = useRef<AbortController | null>(null);
-
-  const clearReport = useCallback(() => {
-    reportRequestRef.current?.abort();
-    setLoading(false);
-    setReport(null);
-    setReportDateRange(null);
-    setError(null);
-    setExportError(null);
-  }, []);
-
-  const generateReport = useCallback(async (
-    request: LocationReportRequest,
-    dateRange: { start: string; end: string }
-  ) => {
-    reportRequestRef.current?.abort();
+  // Presets are anchored to the data, so wait for its last full day.
+  useEffect(() => {
     const controller = new AbortController();
-    reportRequestRef.current = controller;
+    const begin = (last: string) => {
+      if (controller.signal.aborted) return;
+      setLastDay(last);
+      setPeriod(initialPeriod(params, last));
+    };
+    fetchCoverage(controller.signal).then((coverage) => { setFirstDay(coverage.first_date); begin(coverage.last_full_date ?? yesterday()); }, () => begin(yesterday()));
+    fetchPlaceTypes(controller.signal).then((found) => {
+      setTypes(found);
+      // An installation without the default layer opens on its first one.
+      setArea((current) => (current === DEFAULT_AREA && found.length && !found.some((t) => t.id === DEFAULT_AREA.type) ? { kind: "place", type: found[0].id, id: null } : current));
+    }).catch((err) => { if (!controller.signal.aborted) console.error("Place types failed to load", err); });
+    return () => controller.abort();
+  }, [params]);
+
+  useEffect(() => {
+    if (!placeType) return;
+    const controller = new AbortController();
+    fetchPlaceItems(placeType, controller.signal).then((items) => {
+      setPlaces({ type: placeType, items });
+      // A layer holding a single place, such as the whole city, needs no second choice.
+      if (items.length === 1) setArea((current) => (current.kind === "place" && current.type === placeType && !current.id ? { ...current, id: items[0].id } : current));
+    }).catch((err) => { if (!controller.signal.aborted) console.error("Places failed to load", err); });
+    fetchPlaceOutlines(placeType, controller.signal).then((data) => setOutlines({ type: placeType, data }))
+      .catch((err) => { if (!controller.signal.aborted) console.error("Outlines failed to load", err); });
+    return () => controller.abort();
+  }, [placeType]);
+
+  useEffect(() => {
+    setGeometry(null);
+    if (!placeType || !placeId) return;
+    const controller = new AbortController();
+    fetchPlaceGeometry(placeType, placeId, controller.signal).then((place) => setGeometry(place.geometry))
+      .catch((err) => { if (!controller.signal.aborted) console.error("Boundary failed to load", err); });
+    return () => controller.abort();
+  }, [placeType, placeId]);
+
+  // Any change to the area or dates reloads the report. The old one stays,
+  // dimmed, until the new one arrives.
+  useEffect(() => {
+    if (!period) return;
+    const selection = areaRequest(area);
+    const query = new URLSearchParams({ ...areaParams(area), ...(period.preset ? { range: period.preset } : { start_date: period.start, end_date: period.end }) });
+    window.history.replaceState(null, "", `?${query}${window.location.hash}`);
+    setFocus(null);
+    setError(null);
+    if (!selection) {
+      setShown(null);
+      setLoading(false);
+      return;
+    }
+    if (period.start && period.end && period.start > period.end) {
+      setError("The start date is after the end date.");
+      setLoading(false);
+      return;
+    }
+    const request: LocationReportRequest = { ...selection, ...(period.start && { start_date: period.start }), ...(period.end && { end_date: period.end }) };
+    const controller = new AbortController();
     setLoading(true);
-    setError(null);
-    try {
-      const result = await fetchLocationReport(request, controller.signal);
-      if (!controller.signal.aborted) {
-        setReport(result);
-        setReportDateRange(dateRange);
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : "Failed to generate report");
-      }
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
+    const timer = setTimeout(() => {
+      fetchLocationReport(request, controller.signal)
+        .then((report) => { setShown({ report, request, area, period }); setLoading(false); })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setError(err instanceof Error ? err.message : "The report could not be loaded.");
+          setLoading(false);
+        });
+    }, area.kind === "radius" ? 300 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [area, period, attempt]);
+
+  const typeName = types.find((type) => type.id === placeType)?.name ?? "";
+  const options = useMemo(() => (places && places.type === placeType ? places.items.map((item) => ({ id: item.id, label: placeName(typeName, item.name) })) : []), [places, placeType, typeName]);
+  const nameOf = (of: Area, report?: LocationReportResponse): string => {
+    if (of.kind === "radius") {
+      const near = of.center && report ? centerName(report.hex_grid, of.center) : null;
+      return `Within ${num(of.feet)} feet${near ? ` of ${near}` : ""}`;
     }
+    if (of.kind === "polygon") return "Your drawn area";
+    return options.find((option) => option.id === of.id)?.label ?? "Crash report";
+  };
+  const name = shown ? nameOf(shown.area, shown.report) : "";
+  useEffect(() => { document.title = name ? `${name} | Chicago Crash Report` : "Chicago Crash Report"; }, [name]);
+
+  const openPlace = useCallback((id: string) => {
+    setArea((current) => (current.kind === "place" ? { ...current, id } : current));
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
-
-  useEffect(() => () => reportRequestRef.current?.abort(), []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoadingPlaceTypes(true);
-    fetchPlaceTypes(controller.signal)
-      .then((types) => { if (!controller.signal.aborted) setPlaceTypes(types); })
-      .catch((err) => { if (!controller.signal.aborted) console.error("Failed to load place types:", err); })
-      .finally(() => { if (!controller.signal.aborted) setLoadingPlaceTypes(false); });
-    return () => controller.abort();
+  const focusOnMap = useCallback((next: Focus | null) => {
+    setFocus(next);
+    if (next) mapSection.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, []);
+  const setCenter = useCallback((center: LngLat) => setArea((current) => (current.kind === "radius" ? { ...current, center } : current)), []);
+  const setRing = useCallback((ring: LngLat[]) => setArea({ kind: "polygon", ring }), []);
 
-  // The type-change handler clears the ID in the same render. Effects only load
-  // their own type, so Strict Mode replay cannot clear the initial Loop default.
-  useEffect(() => {
-    const controller = new AbortController();
-    setPlaceItems([]);
-    if (!selectedPlaceType) {
-      setLoadingPlaceItems(false);
-      return () => controller.abort();
-    }
-    setLoadingPlaceItems(true);
-    fetchPlaceItems(selectedPlaceType, controller.signal)
-      .then((items) => { if (!controller.signal.aborted) setPlaceItems(items); })
-      .catch((err) => { if (!controller.signal.aborted) console.error("Failed to load place items:", err); })
-      .finally(() => { if (!controller.signal.aborted) setLoadingPlaceItems(false); });
-    return () => controller.abort();
-  }, [selectedPlaceType]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setSelectedPlaceGeometry(null);
-    if (!selectedPlaceType || !selectedPlaceId) return () => controller.abort();
-    fetchPlaceGeometry(selectedPlaceType, selectedPlaceId, controller.signal)
-      .then((result) => { if (!controller.signal.aborted) setSelectedPlaceGeometry(result.geometry); })
-      .catch((err) => { if (!controller.signal.aborted) console.error("Failed to load place geometry:", err); });
-    return () => controller.abort();
-  }, [selectedPlaceType, selectedPlaceId]);
-
-  useEffect(() => {
-    if (!hasAutoLoadedRef.current && selectedPlaceGeometry &&
-        selectedPlaceType === DEFAULT_PLACE_TYPE && selectedPlaceId === DEFAULT_PLACE_ID) {
-      hasAutoLoadedRef.current = true;
-      void generateReport({
-        place_type: selectedPlaceType, place_id: selectedPlaceId,
-        start_date: startDate, end_date: endDate,
-      }, { start: startDate, end: endDate });
-    }
-  }, [selectedPlaceGeometry, selectedPlaceType, selectedPlaceId, startDate, endDate, generateReport]);
-
-  const handlePlaceTypeChange = (placeType: string | null) => {
-    setSelectedPlaceType(placeType);
-    setSelectedPlaceId(null);
-    setPlaceItems([]);
-    setSelectedPlaceGeometry(null);
-    clearReport();
-  };
-
-  const handlePlaceChange = (placeId: string | null) => {
-    setSelectedPlaceId(placeId);
-    setSelectedPlaceGeometry(null);
-    clearReport();
-  };
-
-  // Date preset handler
-  const setDatePreset = useCallback((days: number, label: string) => {
-    setActiveDatePreset(label);
-    if (days === 0) {
-      setStartDate("");
-      setEndDate("");
-    } else {
-      const end = new Date();
-      const start = new Date();
-      start.setDate(start.getDate() - days);
-      setStartDate(start.toISOString().split("T")[0]);
-      setEndDate(end.toISOString().split("T")[0]);
-    }
-  }, []);
-
-  // Handle center selection - clear report when user clicks new location
-  const handleCenterSelect = useCallback((center: [number, number]) => {
-    setSelectedCenter(center);
-    clearReport();
-  }, [clearReport]);
-
-  const handlePolygonComplete = useCallback((polygon: [number, number][]) => {
-    clearReport();
-    setSelectedPolygon(polygon);
-  }, [clearReport]);
-
-  // Handle custom radius input
-  const handleCustomRadiusChange = (value: string) => {
-    setCustomRadiusInput(value);
-    const numValue = parseInt(value, 10);
-    if (!isNaN(numValue) && numValue > 0 && numValue <= 26400) {
-      clearReport();
-      setSelectedRadius(numValue);
-    }
-  };
-
-  const buildLocationRequest = (): LocationReportRequest | null => {
-    const request: LocationReportRequest = {};
-
-    if (selectionMode === "radius" && selectedCenter) {
-      request.latitude = selectedCenter[1];
-      request.longitude = selectedCenter[0];
-      request.radius_feet = selectedRadius;
-    } else if (selectionMode === "polygon" && selectedPolygon) {
-      request.polygon = selectedPolygon;
-    } else if (selectionMode === "place" && selectedPlaceType && selectedPlaceId) {
-      request.place_type = selectedPlaceType;
-      request.place_id = selectedPlaceId;
-    } else {
-      setError("Please select an area on the map first");
-      return null;
-    }
-
-    if (startDate) request.start_date = startDate;
-    if (endDate) request.end_date = endDate;
-
-    return request;
-  };
-
-  const handleGenerateReport = async () => {
-    const request = buildLocationRequest();
-    if (request) await generateReport(request, { start: startDate, end: endDate });
-  };
-
-  const handleExport = async () => {
-    if (!exportDatasets.length) {
-      setExportError("Select at least one dataset to export.");
-      return;
-    }
-
-    if (!reportDateRange) {
-      setExportError("Generate a report first before exporting.");
-      return;
-    }
-
-    const request = buildLocationRequest();
-    if (!request) {
-      return;
-    }
-
-    // Use the frozen report date range, not live input values
-    // This ensures the export matches the displayed report
-    request.start_date = reportDateRange.start || undefined;
-    request.end_date = reportDateRange.end || undefined;
-
-    setExporting(true);
-    setExportError(null);
-
-    try {
-      const url = await exportLocationReport({
-        ...request,
-        datasets: exportDatasets,
-      }, exportApiKey);
-
-      window.location.assign(url);
-    } catch (err) {
-      setExportError(err instanceof Error ? err.message : "Failed to export data");
-    } finally {
-      setExporting(false);
-    }
-  };
-
-  const handleClearSelection = () => {
-    clearReport();
-    setSelectedCenter(null);
-    setSelectedPolygon(null);
-    setSelectedPlaceType(null);
-    setSelectedPlaceId(null);
-    setSelectedPlaceGeometry(null);
-    setReport(null);
-    setReportDateRange(null);
-    setError(null);
-    setExportError(null);
-    setShowExportOptions(false);
-  };
-
-  const hasSelection =
-    (selectionMode === "radius" && selectedCenter !== null) ||
-    (selectionMode === "polygon" && selectedPolygon !== null) ||
-    (selectionMode === "place" && selectedPlaceType !== null && selectedPlaceId !== null);
+  const report = shown?.report ?? null;
+  const baseline = report ? usableBaseline(report.baseline) : null;
+  const prompt = area.kind === "place" ? "Choose a place above, or click one on the map." : area.kind === "radius" ? "Click the map to place your circle." : "Click around the area you want on the map.";
 
   return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Header */}
-        <div className="mb-8">
-          <h1 className="text-3xl font-bold text-gray-900 dark:text-white">
-            Location Crash Report
-          </h1>
-          <p className="mt-1 text-gray-600 dark:text-gray-400">
-            Select an area on the map to generate a detailed crash analysis report
-          </p>
-        </div>
-
-        {/* Controls Panel */}
-        <div className="bg-white dark:bg-gray-800 rounded-lg shadow-md p-4 sm:p-6 mb-8">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* Selection Mode */}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Selection Mode
-              </label>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => {
-                    clearReport();
-                    setSelectionMode("radius");
-                    setSelectedPolygon(null);
-                    setSelectedPlaceType(null);
-                    setSelectedPlaceId(null);
-                    setSelectedPlaceGeometry(null);
-                  }}
-                  className={`flex-1 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                    selectionMode === "radius"
-                      ? "bg-blue-600 text-white"
-                      : "bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600"
-                  }`}
-                >
-                  Radius
-                </button>
-                <button
-                  onClick={() => {
-                    clearReport();
-                    setSelectionMode("polygon");
-                    setSelectedCenter(null);
-                    setSelectedPlaceType(null);
-                    setSelectedPlaceId(null);
-                    setSelectedPlaceGeometry(null);
-                  }}
-                  className={`flex-1 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                    selectionMode === "polygon"
-                      ? "bg-blue-600 text-white"
-                      : "bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600"
-                  }`}
-                >
-                  Polygon
-                </button>
-                <button
-                  onClick={() => {
-                    clearReport();
-                    setSelectionMode("place");
-                    setSelectedCenter(null);
-                    setSelectedPolygon(null);
-                  }}
-                  className={`flex-1 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                    selectionMode === "place"
-                      ? "bg-blue-600 text-white"
-                      : "bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600"
-                  }`}
-                >
-                  Place
-                </button>
-              </div>
-            </div>
-
-            {/* Radius Selector (only show in radius mode) */}
-            {selectionMode === "radius" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                  Radius: <span className="font-bold text-blue-600 dark:text-blue-400">{formatRadius(selectedRadius)}</span>
-                </label>
-                <div className="flex items-center gap-3">
-                  {/* Continuous slider with logarithmic scale */}
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={0.5}
-                    value={radiusToSlider(selectedRadius)}
-                    onChange={(e) => {
-                      const newRadius = sliderToRadius(Number(e.target.value));
-                      clearReport();
-                      setSelectedRadius(newRadius);
-                      setCustomRadiusInput(""); // Clear custom input when using slider
-                    }}
-                    className="flex-1 h-2 bg-gray-200 dark:bg-gray-600 rounded-lg appearance-none cursor-pointer accent-blue-600"
-                  />
-                  {/* Custom input - shows slider value in grey, user input in normal color */}
-                  <input
-                    type="number"
-                    min="25"
-                    max="26400"
-                    placeholder="ft"
-                    value={customRadiusInput || selectedRadius}
-                    onChange={(e) => handleCustomRadiusChange(e.target.value)}
-                    onFocus={(e) => {
-                      // Select all text on focus for easy replacement
-                      e.target.select();
-                    }}
-                    className={`w-16 px-2 py-1.5 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-xs text-center ${
-                      customRadiusInput
-                        ? "text-gray-900 dark:text-gray-100"
-                        : "text-gray-400 dark:text-gray-500"
-                    }`}
-                  />
-                </div>
-                {/* Tick marks */}
-                <div className="flex justify-between text-[10px] text-gray-400 dark:text-gray-500 mt-1 px-0.5">
-                  <span>25 ft</span>
-                  <span>10,560 ft</span>
-                </div>
-              </div>
-            )}
-
-            {/* Place Selector (only show in place mode) */}
-            {selectionMode === "place" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                  Place
-                </label>
-                <div className="space-y-2">
-                  <select
-                    value={selectedPlaceType || ""}
-                    onChange={(e) => handlePlaceTypeChange(e.target.value || null)}
-                    disabled={loadingPlaceTypes}
-                    className="w-full px-2 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
-                  >
-                    <option value="">
-                      {loadingPlaceTypes ? "Loading..." : "Select type..."}
-                    </option>
-                    {placeTypes.map((type) => (
-                      <option key={type.id} value={type.id}>
-                        {type.name} ({type.feature_count})
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={selectedPlaceId || ""}
-                    onChange={(e) => handlePlaceChange(e.target.value || null)}
-                    disabled={!selectedPlaceType || loadingPlaceItems}
-                    className="w-full px-2 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm disabled:opacity-50"
-                  >
-                    <option value="">
-                      {loadingPlaceItems
-                        ? "Loading..."
-                        : selectedPlaceType
-                        ? "Select place..."
-                        : "Select type first"}
-                    </option>
-                    {placeItems.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.display_name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            {/* Date Range - spans 2 columns on larger screens when radius/place is hidden */}
-            <div className={selectionMode === "polygon" ? "sm:col-span-2" : ""}>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Date Range
-              </label>
-              {/* Quick presets */}
-              <div className="flex gap-1 flex-wrap mb-2">
-                {[
-                  { label: "7d", days: 7 },
-                  { label: "30d", days: 30 },
-                  { label: "90d", days: 90 },
-                  { label: "1yr", days: 365 },
-                  { label: "All", days: 0 },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    onClick={() => setDatePreset(preset.days, preset.label)}
-                    className={`px-2 py-1 text-xs rounded transition-colors ${
-                      activeDatePreset === preset.label
-                        ? "bg-blue-600 text-white"
-                        : "bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              {/* Date inputs */}
-              <div className="flex items-center gap-1">
-                <input
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => {
-                    setStartDate(e.target.value);
-                    setActiveDatePreset(null);
-                  }}
-                  className="flex-1 min-w-0 px-2 py-1.5 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-xs"
-                />
-                <span className="text-gray-400 text-xs">–</span>
-                <input
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => {
-                    setEndDate(e.target.value);
-                    setActiveDatePreset(null);
-                  }}
-                  className="flex-1 min-w-0 px-2 py-1.5 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-xs"
-                />
-              </div>
-            </div>
-
-            {/* Action Buttons */}
-            <div className="flex flex-col justify-end gap-2">
-              <div className="flex gap-2">
-                {hasSelection && (
-                  <button
-                    onClick={handleClearSelection}
-                    className="flex-1 px-3 py-2 bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500 text-gray-700 dark:text-gray-200 rounded-md text-sm font-medium"
-                  >
-                    Clear
-                  </button>
-                )}
-                <button
-                  onClick={handleGenerateReport}
-                  disabled={!hasSelection || loading}
-                  className={`flex-1 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                    hasSelection && !loading
-                      ? "bg-blue-600 hover:bg-blue-700 text-white"
-                      : "bg-gray-300 dark:bg-gray-600 text-gray-500 dark:text-gray-400 cursor-not-allowed"
-                  }`}
-                >
-                  {loading ? (
-                    <span className="flex items-center justify-center gap-2">
-                      <svg
-                        className="animate-spin h-4 w-4"
-                        xmlns="http://www.w3.org/2000/svg"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                      >
-                        <circle
-                          className="opacity-25"
-                          cx="12"
-                          cy="12"
-                          r="10"
-                          stroke="currentColor"
-                          strokeWidth="4"
-                        />
-                        <path
-                          className="opacity-75"
-                          fill="currentColor"
-                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                        />
-                      </svg>
-                      Generating...
-                    </span>
-                  ) : (
-                    "Generate"
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Instructions */}
-          <div className="mt-3 text-xs text-gray-500 dark:text-gray-400">
-            {selectionMode === "radius" ? (
-              <p>Click on the map to place a center point.</p>
-            ) : selectionMode === "polygon" ? (
-              <p>Click to draw vertices. Double-click to finish.</p>
-            ) : (
-              <p>Select a place type and place from the dropdowns above.</p>
-            )}
-          </div>
-        </div>
-
-        {/* Loading Indicator */}
-        {loading && (
-          <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4 mb-8">
-            <div className="flex items-center gap-3">
-              <svg
-                className="animate-spin h-5 w-5 text-blue-600 dark:text-blue-400"
-                xmlns="http://www.w3.org/2000/svg"
-                fill="none"
-                viewBox="0 0 24 24"
-              >
-                <circle
-                  className="opacity-25"
-                  cx="12"
-                  cy="12"
-                  r="10"
-                  stroke="currentColor"
-                  strokeWidth="4"
-                />
-                <path
-                  className="opacity-75"
-                  fill="currentColor"
-                  d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                />
-              </svg>
-              <p className="text-blue-800 dark:text-blue-200 font-medium">
-                Generating report... This may take a few seconds.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Error Message */}
+    <>
+      {period && lastDay && (
+        <Controls area={area} period={period} lastDay={lastDay} placeTypes={types} places={options}
+          loadingPlaces={!!placeType && places?.type !== placeType} onArea={setArea} onPeriod={setPeriod} />
+      )}
+      <div className="mx-auto max-w-[1320px] px-4 sm:px-6">
         {error && (
-          <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-4 mb-8">
-            <p className="text-red-800 dark:text-red-200">{error}</p>
+          <div role="alert" className="mt-6 flex flex-wrap items-center gap-4 rounded border border-worse px-4 py-3">
+            <p>{error}</p><button type="button" className="button" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
           </div>
         )}
-
-        {/* Map */}
-        <div className="bg-white dark:bg-gray-800 rounded-lg shadow-md p-6 mb-8">
-          <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-white">
-              Select Area
-            </h2>
-            {report && (
-              <div className="relative">
-                <button
-                  onClick={() => setShowExportOptions((prev) => !prev)}
-                  className="inline-flex items-center gap-2 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 shadow-sm transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-                >
-                  Export
-                  <span
-                    className={`text-xs transition-transform ${
-                      showExportOptions ? "rotate-180" : ""
-                    }`}
-                  >
-                    ▼
-                  </span>
-                </button>
-                {showExportOptions && (
-                  <div className="absolute right-0 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-4 text-sm shadow-lg dark:border-gray-700 dark:bg-gray-900 z-50">
-                    <p className="font-medium text-gray-800 dark:text-gray-100">
-                      Export Data
-                    </p>
-                    <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                      Download raw records for this report.
-                    </p>
-                    <div className="mt-3 space-y-2">
-                      {[
-                        { id: "crashes", label: "Crashes" },
-                        { id: "people", label: "People" },
-                        { id: "vehicles", label: "Vehicles" },
-                        { id: "vision_zero", label: "Vision Zero" },
-                      ].map((dataset) => (
-                        <label
-                          key={dataset.id}
-                          className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300"
-                        >
-                          <input
-                            type="checkbox"
-                            className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600"
-                            checked={exportDatasets.includes(
-                              dataset.id as LocationReportDataset
-                            )}
-                            onChange={(event) => {
-                              setExportDatasets((prev) => {
-                                if (event.target.checked) {
-                                  return [
-                                    ...prev,
-                                    dataset.id as LocationReportDataset,
-                                  ];
-                                }
-                                return prev.filter((item) => item !== dataset.id);
-                              });
-                            }}
-                          />
-                          {dataset.label}
-                        </label>
-                      ))}
-                    </div>
-                    <label className="block mt-3 text-xs text-gray-600 dark:text-gray-300">
-                      API key (if required by this server)
-                      <input type="password" autoComplete="off" value={exportApiKey} onChange={(event) => setExportApiKey(event.target.value)} className="mt-1 w-full rounded border p-2 bg-white dark:bg-gray-900" />
-                      <span className="block mt-1">Kept only for this page session.</span>
-                    </label>
-                    {exportError && (
-                      <p className="mt-2 text-xs text-red-600 dark:text-red-400">
-                        {exportError}
-                      </p>
-                    )}
-                    <button
-                      onClick={handleExport}
-                      disabled={exporting}
-                      className={`mt-3 w-full rounded-md px-3 py-2 text-sm font-medium transition-colors ${
-                        !exporting
-                          ? "bg-emerald-600 text-white hover:bg-emerald-700"
-                          : "bg-gray-300 text-gray-500 dark:bg-gray-700 dark:text-gray-400"
-                      }`}
-                    >
-                      {exporting ? "Preparing export..." : "Download Export"}
-                    </button>
-                  </div>
-                )}
-              </div>
+        <p role="status" className={loading ? "pt-3 text-[15px] text-muted" : "sr-only"}>{loading ? "Updating the report…" : shown ? `Report ready for ${name}` : prompt}</p>
+        <div className={`transition-opacity ${loading && shown ? "opacity-50" : ""}`} aria-busy={loading}>
+          {shown && report && lastDay ? (
+            <div className="relative">
+              <Headline name={name} report={report} period={shown.period} baseline={baseline} firstDay={firstDay} lastDay={lastDay} />
+              <div className="mt-6 lg:absolute lg:right-0 lg:top-9 lg:mt-0"><Actions request={shown.request} /></div>
+            </div>
+          ) : !loading && !error && <h1 className="pt-8 text-3xl font-bold">{prompt}</h1>}
+        </div>
+        <div ref={mapSection} className="scroll-mt-20">
+          <Section title={report || loading ? "Where the harm is" : "Choose an area"} intro={report ? <>The stronger the color, the worse the crashes. <a className="link" href="#method">How the severity score works</a>.</> : undefined}>
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+              <CrashMap area={area} geometry={geometry} outlines={outlines && outlines.type === placeType ? outlines.data : null} placeType={typeName}
+                report={report} stale={loading} focus={focus} onPlace={openPlace} onCenter={setCenter} onRing={setRing} />
+              {report && <HotSpots report={report} focus={focus} onFocus={setFocus} />}
+            </div>
+          </Section>
+        </div>
+        {shown && report && (
+          <div className={`transition-opacity ${loading ? "opacity-50" : ""}`}>
+            <Trend report={report} period={shown.period} />
+            {shown.area.kind === "place" && shown.area.type && shown.area.id && (
+              <Peers type={shown.area.type} typeName={typeName} count={options.length} id={shown.area.id} period={shown.period} onPlace={openPlace} />
             )}
+            <SeriousCrashes key={shown.request.place_id ?? "area"} report={report} onFocus={focusOnMap} />
+            <div className="grid grid-cols-1 gap-x-12 lg:grid-cols-2">
+              <Who report={report} />
+              <When data={report.hour_day_counts} />
+            </div>
+            <How report={report} />
+            <Costs report={report} period={shown.period} baseline={baseline} />
+            <Method weights={report.severity_weights} />
           </div>
-          {report?.map_truncated && <p className="px-4 py-2 text-sm text-amber-800 dark:text-amber-300" role="status">Map shows the latest {report.crashes_geojson.features.length.toLocaleString()} of {report.stats.total_crashes.toLocaleString()} crashes. Statistics and charts include the full selection.</p>}
-          <LocationReportMap
-            mode={selectionMode}
-            selectedCenter={selectedCenter}
-            selectedRadius={selectedRadius}
-            selectedPolygon={selectedPolygon}
-            selectedPlaceGeometry={selectedPlaceGeometry}
-            onCenterSelect={handleCenterSelect}
-            onPolygonComplete={handlePolygonComplete}
-            reportData={report}
-            startDate={reportDateRange?.start ?? ""}
-            endDate={reportDateRange?.end ?? ""}
-          />
-        </div>
-
-        {/* Report Results */}
-        {report && (
-          <>
-            {/* Stats Cards */}
-            <ReportStats stats={report.stats} />
-            <p className="mt-3 text-sm text-gray-600 dark:text-gray-400">Injury and fatality summaries use crash records. Road-user counts and cost estimates use linked person records, which can differ as the source datasets are revised.</p>
-            <TimingHeatmap data={report.hour_day_counts || []} />
-            <RoadUserTable data={report.road_user_severity || []} />
-
-            {/* Two-column layout for trends and causes */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mt-8">
-              {/* Trend Sparklines */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg shadow-md p-6">
-                <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">
-                  Monthly Trends — Selected Period
-                </h2>
-                <TrendSparklines data={report.monthly_trends} />
-              </div>
-
-              {/* Causes Table */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg shadow-md p-6">
-                <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">
-                  Primary Crash Causes
-                </h2>
-                <CausesTable causes={report.causes} />
-              </div>
-            </div>
-
-            {/* Cost Methodology Footnote */}
-            <div className="mt-8 p-4 bg-gray-50 dark:bg-gray-800/50 rounded-lg border border-gray-200 dark:border-gray-700">
-              <div className="flex items-start gap-3">
-                <span className="inline-flex items-center justify-center w-5 h-5 text-xs font-bold bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400 rounded-full flex-shrink-0 mt-0.5">i</span>
-                <div className="text-xs text-gray-600 dark:text-gray-400 space-y-2">
-                  <p className="font-medium text-gray-700 dark:text-gray-300">Cost Estimation Methodology</p>
-                  <p>
-                    Cost estimates are calculated using the Federal Highway Administration (FHWA) KABCO injury-based
-                    methodology. <strong>Economic costs</strong> include medical expenses, lost productivity, legal costs,
-                    and property damage. <strong>Societal costs</strong> add the value of lost quality of life (QALY -
-                    Quality-Adjusted Life Years) to capture the full impact on individuals and communities.
-                  </p>
-                  <p>
-                    Costs are calculated per-person based on injury severity classification (K=Fatal, A=Incapacitating,
-                    B=Non-incapacitating, C=Possible injury, O=No injury), plus per-vehicle costs. Values are in 2024 dollars.
-                  </p>
-                  <p>
-                    <a
-                      href="https://highways.dot.gov/sites/fhwa.dot.gov/files/2025-10/CrashCostFactSheet_508_OCT2025.pdf"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
-                    >
-                      View FHWA Crash Cost Fact Sheet (PDF)
-                    </a>
-                  </p>
-                </div>
-              </div>
-            </div>
-          </>
         )}
-
-        {/* Credits */}
-        <div className="mt-8 text-center text-sm text-gray-600 dark:text-gray-400">
-          <p>
-            Made by{" "}
-            <a
-              href="https://bsky.app/profile/mclean.bsky.social"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-gray-900 dark:hover:text-gray-200"
-            >
-              Michael McLean
-            </a>
-            {" "}with inspiration from{" "}
-            <a
-              href="https://bsky.app/profile/ronythebikeczar.bsky.social/post/3liz34uzh7k2b"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-gray-900 dark:hover:text-gray-200"
-            >
-              Rony Islam
-            </a>
-          </p>
-        </div>
-
       </div>
-    </div>
+    </>
   );
 }

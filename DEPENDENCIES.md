@@ -6,6 +6,6 @@ The backend uses Rust 1.99.1, Axum/Tokio for HTTP and background work, DuckDB 2.
 
 GDAL's `ogr2ogr` handles shapefile and foreign-CRS conversion; the application bounds its lifetime and output. The container includes GDAL and system certificate roots. The Rust application does not require Python; a distribution's GDAL package may include its own language bindings.
 
-The frontend uses Next.js 15, React 19, MapLibre 6, react-map-gl 8, Recharts and Tailwind. MapLibre 6 requires WebGL 2. `frontend/package-lock.json` pins the installed dependency graph. Node 22 is used in CI and the image; `frontend/.nvmrc` selects that development version.
+The frontend uses Next.js 15, React 19, MapLibre 6, react-map-gl 8, the self-hosted Overpass font and Tailwind. Charts are plain HTML and CSS. MapLibre 6 requires WebGL 2. `frontend/package-lock.json` pins the installed dependency graph. Node 22 is used in CI and the image; `frontend/.nvmrc` selects that development version.
 
 Run the dependency audits described in [SECURITY.md](SECURITY.md). Review version changes with a clean install, native tests, frontend type checking/build and a real map/browser check. Do not replace pinned native binaries or disable signature/ABI validation to work around an extension mismatch.

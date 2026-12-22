@@ -9,6 +9,7 @@ The embedded admin calls `/admin/api/*`. This alias retains the same authenticat
 | `GET /`, `/health`, `/version` | Local runtime identity, engine/source hash and health; health does not make an external portal request on every probe. | Public |
 | `GET /runtime/info` | Protected PID, engine/resource/cache settings and source hash for reproducible profiling. | Required |
 | `GET /dashboard/stats`, `/dashboard/trends/weekly`, `/dashboard/crashes/geojson`, `/dashboard/crashes/by-hour`, `/dashboard/crashes/by-cause`; `POST /dashboard/location-report` | Existing JSON contracts and date/geometry semantics; all 11 real-data comparison cases passed. Only map results are capped. Optional bounded cache covers public reads only. | Public |
+| `GET /dashboard/coverage`, `/places/types/{type}/outlines`, `/places/types/{type}/comparison` | Added after the migration for the location report. Comparisons need both dates and cover at most 731 days. | Public |
 | `POST /dashboard/location-report/export` | Explicitly retired synchronous export; use durable `/exports`. | Required |
 | `GET /places/types`, `/places/types/{type}/items`, `/places/types/{type}/items/{id}/geometry` | Native and uploaded place identifiers, including URL-encoded `layer:` IDs; labels and geometry retained. | Public |
 | `POST /exports`; `GET /exports/{id}`, `/exports/{id}/download` | Durable bounded queue, frozen selection, schema-v1 columns, expiry and signed downloads; no credential in download URL. | Required; signed artifact URL authorizes only that download |

@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, Timelike, Utc};
 use chrono_tz::America::Chicago;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +42,49 @@ const COSTS: [(&str, i64, i64, &str); 5] = [
     ),
     ("NO INDICATION OF INJURY", 0, 0, "No Indication (O)"),
 ];
+/// Severity points per person: the square root of each FHWA societal cost relative
+/// to one property-damage-only vehicle. It keeps the FHWA order of harm while
+/// stopping a single death from hiding a corner that injures people every month.
+/// A crash with no reported injury scores one point.
+pub const SEVERITY_WEIGHTS: [(&str, i64); 4] = [
+    ("fatal", 33),
+    ("serious", 10),
+    ("minor", 5),
+    ("possible", 3),
+];
+const PDO_ECONOMIC: i64 = 6269;
+const PDO_QALY: i64 = 3927;
+/// Fixed local projection for map bins; accurate to well under one bin citywide.
+const GRID_ORIGIN: (f64, f64) = (-87.65, 41.85);
+const GRID_METERS: (f64, f64) = (83_045.0, 111_082.0);
+/// Hot spots sum a sliding window of three cells per side: about 300 by 300 feet.
+const SPOT_CELL_METERS: f64 = 30.0;
+const SPOT_LIMIT: usize = 12;
+const HEX_EDGES: [f64; 5] = [50.0, 75.0, 110.0, 160.0, 240.0];
+const MAX_WEEKLY_DAYS: i64 = 731;
+const SUMMARY_FIELDS: [&str; 19] = [
+    "crashes",
+    "killed",
+    "serious",
+    "minor",
+    "possible",
+    "severe_crashes",
+    "injury_crashes",
+    "hit_and_run",
+    "hit_and_run_injury",
+    "walk_bike_crashes",
+    "score",
+    "walking_hurt",
+    "walking_severe",
+    "biking_hurt",
+    "biking_severe",
+    "children_hurt",
+    "children_severe",
+    "seniors_hurt",
+    "seniors_severe",
+];
+pub const COMPARISON_RANGE_ERROR: &str =
+    "Place comparisons require start_date and end_date at most 731 days apart";
 const NATIVE: [(&str, &str, &str, &str); 5] = [
     ("wards", "ward", "Wards", "Ward"),
     (
@@ -741,14 +784,14 @@ pub fn selected_crashes(db: &Database, request: &LocationRequest) -> Result<Sele
 }
 
 fn costs(counts: &[Value], pdo: i64) -> Value {
-    let mut total_economic = pdo * 6269;
-    let mut total_societal = pdo * (6269 + 3927);
+    let mut total_economic = pdo * PDO_ECONOMIC;
+    let mut total_societal = pdo * (PDO_ECONOMIC + PDO_QALY);
     let injury_costs=COSTS.into_iter().map(|(class,economic,qaly,label)| {
         let n=counts.iter().find(|r|r["injury_classification"]==class).and_then(|r|r["count"].as_i64()).unwrap_or(0);
         total_economic+=n*economic; total_societal+=n*(economic+qaly);
         json!({"classification":class,"classification_label":label,"count":n,"unit_economic_cost":economic,"unit_qaly_cost":qaly,"subtotal_economic":n*economic,"subtotal_societal":n*(economic+qaly)})
     }).collect::<Vec<_>>();
-    json!({"injury_costs":injury_costs,"vehicle_costs":{"count":pdo,"unit_economic_cost":6269,"unit_qaly_cost":3927,"subtotal_economic":pdo*6269,"subtotal_societal":pdo*(6269+3927)},"total_economic":total_economic,"total_societal":total_societal})
+    json!({"injury_costs":injury_costs,"vehicle_costs":{"count":pdo,"unit_economic_cost":PDO_ECONOMIC,"unit_qaly_cost":PDO_QALY,"subtotal_economic":pdo*PDO_ECONOMIC,"subtotal_societal":pdo*(PDO_ECONOMIC+PDO_QALY)},"total_economic":total_economic,"total_societal":total_societal})
 }
 
 fn report_month_count(first: NaiveDateTime, last: NaiveDateTime) -> Result<usize> {
@@ -798,6 +841,13 @@ pub fn fill_report_months(rows: &[Value], dates: &DateRange, now: NaiveDateTime)
         let month = cursor.format("%Y-%m").to_string();
         let row = months.get(month.as_str());
         result.push(json!({"month":month,"partial":first>cursor || (end.is_some() && last<following-Duration::microseconds(1)) || now<following,"crashes":row.map_or(0,|r|r["crashes"].as_i64().unwrap_or(0)),"injuries":row.map_or(0,|r|r["injuries"].as_i64().unwrap_or(0)),"fatalities":row.map_or(0,|r|r["fatalities"].as_i64().unwrap_or(0))}));
+        if let (Some(row), Some(object)) = (row, result.last_mut().and_then(Value::as_object_mut)) {
+            for key in ["serious", "walk_bike_hurt", "score"] {
+                if let Some(value) = row.get(key) {
+                    object.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
         cursor = following;
     }
     Ok(json!(result))
@@ -807,6 +857,195 @@ pub fn location_report(db: &Database, request: &LocationRequest) -> Result<Value
     location_report_at(db, request, now_chicago())
 }
 
+struct Baseline {
+    kind: &'static str,
+    start: NaiveDate,
+    end: NaiveDate,
+}
+
+struct ReportWindows {
+    /// Last day of the newest seven-day block.
+    anchor: NaiveDate,
+    weeks: i64,
+    baseline: Option<Baseline>,
+}
+
+/// Choose a like-for-like baseline and enough weekly history to judge it.
+///
+/// Up to 13 weeks compares the same weekdays 52 weeks earlier; up to a year
+/// compares the same calendar dates; longer ranges compare the preceding period.
+fn report_windows(dates: &DateRange, now: NaiveDateTime) -> Result<ReportWindows> {
+    let (start, end) = normalized_dates(dates)?;
+    let anchor = end.unwrap_or(now).min(now).date();
+    let mut windows = ReportWindows {
+        anchor,
+        weeks: 0,
+        baseline: None,
+    };
+    let Some(start) = start.map(|value| value.date()) else {
+        return Ok(windows);
+    };
+    if start > anchor {
+        return Ok(windows);
+    }
+    let days = (anchor - start).num_days() + 1;
+    if days <= MAX_WEEKLY_DAYS && start.year() > 3 {
+        windows.weeks = ((days + 6) / 7).max(52) + 52;
+    }
+    if end.is_some() {
+        let last_year = |date: NaiveDate| date.checked_sub_months(Months::new(12));
+        let (kind, from, to) = if days <= 91 {
+            (
+                "same_weeks_last_year",
+                start - Duration::days(364),
+                anchor - Duration::days(364),
+            )
+        } else if days <= 366 {
+            (
+                "same_dates_last_year",
+                last_year(start).context("Invalid baseline date")?,
+                last_year(anchor)
+                    .context("Invalid baseline date")?
+                    .min(start - Duration::days(1)),
+            )
+        } else {
+            (
+                "preceding_period",
+                start - Duration::days(days),
+                start - Duration::days(1),
+            )
+        };
+        if from.year() >= 1 {
+            windows.baseline = Some(Baseline {
+                kind,
+                start: from,
+                end: to,
+            });
+        }
+    }
+    Ok(windows)
+}
+
+/// Dates here come from `chrono`, never from request text.
+fn window_predicate(start: NaiveDate, end: NaiveDate) -> String {
+    format!(
+        "(crash_date >= TIMESTAMP '{start} 00:00:00' AND crash_date < TIMESTAMP '{} 00:00:00')",
+        end + Duration::days(1)
+    )
+}
+
+fn area_square_meters(db: &Database, area: &Value) -> Result<f64> {
+    let geometry = area.get("geometry").unwrap_or(area);
+    row(
+        db,
+        "SELECT ST_Area_Spheroid(ST_GeomFromGeoJSON($1)) AS area",
+        &[json!(serde_json::to_string(geometry)?)],
+    )?["area"]
+        .as_f64()
+        .context("Selection area is unavailable")
+}
+
+/// Smallest bin that keeps the grid near 1,500 cells, so bins stay close to one
+/// intersection in a ward and remain legible across the whole city.
+fn hex_edge(area: f64) -> f64 {
+    HEX_EDGES
+        .into_iter()
+        .find(|edge| area / (1.5 * 3.0_f64.sqrt() * edge * edge) <= 1500.0)
+        .unwrap_or(HEX_EDGES[HEX_EDGES.len() - 1])
+}
+
+fn lng_lat(x: f64, y: f64) -> (f64, f64) {
+    let round = |value: f64| (value * 1e6).round() / 1e6;
+    (
+        round(GRID_ORIGIN.0 + x / GRID_METERS.0),
+        round(GRID_ORIGIN.1 + y / GRID_METERS.1),
+    )
+}
+
+fn hex_grid(cells: Vec<Value>, edge: f64) -> Value {
+    let cells = cells
+        .into_iter()
+        .map(|mut cell| {
+            let q = cell["q"].as_f64().unwrap_or(0.0);
+            let r = cell["r"].as_f64().unwrap_or(0.0);
+            let (lng, lat) = lng_lat(edge * 3.0_f64.sqrt() * (q + r / 2.0), edge * 1.5 * r);
+            if let Some(object) = cell.as_object_mut() {
+                object.remove("q");
+                object.remove("r");
+                object.insert("longitude".into(), json!(lng));
+                object.insert("latitude".into(), json!(lat));
+            }
+            cell
+        })
+        .collect::<Vec<_>>();
+    json!({"edge_feet":(edge / 0.3048).round(),"edge_longitude":edge / GRID_METERS.0,
+        "edge_latitude":edge / GRID_METERS.1,"cells":cells})
+}
+
+/// Keep the highest-scoring windows whose cells do not overlap, so no crash is
+/// counted in two ranked places.
+fn distinct_spots(candidates: Vec<Value>) -> Value {
+    let mut kept: Vec<(i64, i64, Value)> = Vec::new();
+    for mut spot in candidates {
+        let (gx, gy) = (
+            spot["gx"].as_i64().unwrap_or(0),
+            spot["gy"].as_i64().unwrap_or(0),
+        );
+        if kept
+            .iter()
+            .any(|(x, y, _)| (x - gx).abs() < 3 && (y - gy).abs() < 3)
+        {
+            continue;
+        }
+        let (lng, lat) = lng_lat(
+            spot["x"].as_f64().unwrap_or(0.0),
+            spot["y"].as_f64().unwrap_or(0.0),
+        );
+        if let Some(object) = spot.as_object_mut() {
+            for key in ["gx", "gy", "x", "y"] {
+                object.remove(key);
+            }
+            object.insert("longitude".into(), json!(lng));
+            object.insert("latitude".into(), json!(lat));
+        }
+        kept.push((gx, gy, spot));
+        if kept.len() == SPOT_LIMIT {
+            break;
+        }
+    }
+    json!(
+        kept.into_iter()
+            .map(|(_, _, spot)| spot)
+            .collect::<Vec<_>>()
+    )
+}
+
+/// A window with no crashes has no SQL row; report explicit zeros instead.
+fn summary(rows: &[Value], name: &str, costs: &Value) -> Value {
+    let found = rows.iter().find(|row| row["name"] == name);
+    let mut result = SUMMARY_FIELDS
+        .into_iter()
+        .map(|key| {
+            let value = found.and_then(|row| row[key].as_i64()).unwrap_or(0);
+            (key.to_owned(), json!(value))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    result.insert("economic_cost".into(), costs["total_economic"].clone());
+    result.insert("societal_cost".into(), costs["total_societal"].clone());
+    Value::Object(result)
+}
+
+fn take_list(report: &mut Value, key: &str) -> Result<Vec<Value>> {
+    match report
+        .as_object_mut()
+        .and_then(|object| object.remove(key))
+        .with_context(|| format!("Missing report section: {key}"))?
+    {
+        Value::Array(rows) => Ok(rows),
+        _ => bail!("Invalid report section: {key}"),
+    }
+}
+
 pub fn location_report_at(
     db: &Database,
     request: &LocationRequest,
@@ -814,10 +1053,44 @@ pub fn location_report_at(
 ) -> Result<Value> {
     request.validate_report_dates()?;
     let selection = selected_crashes(db, request)?;
-    let sql = include_str!("../sql/location_report.sql")
-        .replace("__SELECTION__", &selection.sql)
+    let windows = report_windows(&request.dates(), now)?;
+    let area = area_square_meters(db, &selection.query_area)?;
+    let edge = hex_edge(area);
+    let baseline = windows
+        .baseline
+        .as_ref()
+        .map_or_else(|| "FALSE".to_owned(), |b| window_predicate(b.start, b.end));
+    let weekly = if windows.weeks > 0 {
+        window_predicate(
+            windows.anchor - Duration::days(7 * windows.weeks - 1),
+            windows.anchor,
+        )
+    } else {
+        "FALSE".to_owned()
+    };
+    let mut sql = include_str!("../sql/location_report.sql")
+        .replace("__SPATIAL__", &selection.spatial_sql)
+        .replace("__SELECTED__", &selection.date_sql)
+        .replace("__BASELINE__", &baseline)
+        .replace("__CONTEXT__", &weekly)
+        .replace("__ANCHOR__", &windows.anchor.to_string())
+        .replace("__WEEKS__", &windows.weeks.to_string())
+        .replace("__HEX_EDGE__", &edge.to_string())
+        .replace("__SPOT__", &SPOT_CELL_METERS.to_string())
+        .replace("__ORIGIN_LNG__", &GRID_ORIGIN.0.to_string())
+        .replace("__ORIGIN_LAT__", &GRID_ORIGIN.1.to_string())
+        .replace("__METERS_LNG__", &GRID_METERS.0.to_string())
+        .replace("__METERS_LAT__", &GRID_METERS.1.to_string())
         .replace("__CYCLIST__", CYCLIST)
         .replace("__KNOWN__", KNOWN);
+    for ((_, weight), slot) in SEVERITY_WEIGHTS.into_iter().zip([
+        "__WEIGHT_K__",
+        "__WEIGHT_A__",
+        "__WEIGHT_B__",
+        "__WEIGHT_C__",
+    ]) {
+        sql = sql.replace(slot, &weight.to_string());
+    }
     let mut report = parse_json(&row(db, &sql, &selection.params)?["payload"])?;
     let total = report["stats"]["total_crashes"]
         .as_i64()
@@ -830,16 +1103,25 @@ pub fn location_report_at(
             cause["percentage"] = json!(format!("{percentage:.1}").parse::<f64>()?);
         }
     }
-    let counts = report["injury_counts"]
-        .as_array()
-        .context("Missing injury counts")?;
+    let counts = take_list(&mut report, "injury_counts")?;
+    let baseline_counts = take_list(&mut report, "baseline_injury_counts")?;
+    let summaries = take_list(&mut report, "summaries")?;
     let pdo = report["stats"]["pdo_vehicles"]
         .as_i64()
         .context("Missing vehicle count")?;
-    let costs = costs(counts, pdo);
-    report["stats"]["estimated_economic_damages"] = costs["total_economic"].clone();
-    report["stats"]["estimated_societal_costs"] = costs["total_societal"].clone();
-    report["stats"]["cost_breakdown"] = costs;
+    let selected_costs = costs(&counts, pdo);
+    let baseline_costs = costs(
+        &baseline_counts,
+        report["baseline_pdo_vehicles"].as_i64().unwrap_or(0),
+    );
+    report["summary"] = summary(&summaries, "selected", &selected_costs);
+    report["baseline"] = windows.baseline.as_ref().map_or(Value::Null, |b| {
+        json!({"kind":b.kind,"start_date":b.start.to_string(),"end_date":b.end.to_string(),
+            "summary":summary(&summaries, "baseline", &baseline_costs)})
+    });
+    report["stats"]["estimated_economic_damages"] = selected_costs["total_economic"].clone();
+    report["stats"]["estimated_societal_costs"] = selected_costs["total_societal"].clone();
+    report["stats"]["cost_breakdown"] = selected_costs;
     if let Some(stats) = report["stats"].as_object_mut() {
         stats.remove("pdo_vehicles");
     }
@@ -850,20 +1132,167 @@ pub fn location_report_at(
         &request.dates(),
         now,
     )?;
-    let points = report["map_points"]
-        .as_array_mut()
-        .context("Missing map points")?;
-    let points = std::mem::take(points);
+    let weeks = take_list(&mut report, "weeks")?;
+    report["weekly_trends"] = json!(
+        weeks
+            .into_iter()
+            .map(|mut week| {
+                let back = week["weeks_back"].as_i64().unwrap_or(0);
+                let end = windows.anchor - Duration::days(7 * back);
+                if let Some(object) = week.as_object_mut() {
+                    object.remove("weeks_back");
+                    object.insert(
+                        "start_date".into(),
+                        json!((end - Duration::days(6)).to_string()),
+                    );
+                    object.insert("end_date".into(), json!(end.to_string()));
+                }
+                week
+            })
+            .collect::<Vec<_>>()
+    );
+    let hexes = take_list(&mut report, "hexes")?;
+    report["hex_grid"] = hex_grid(hexes, edge);
+    let spots = take_list(&mut report, "spots")?;
+    report["hot_spots"] = distinct_spots(spots);
+    let points = take_list(&mut report, "map_points")?;
     report["map_truncated"] =
         json!(report["stats"]["total_crashes"].as_u64().unwrap_or(0) > points.len() as u64);
+    let details = points
+        .iter()
+        .map(|p| {
+            json!([
+                p["first_crash_type"],
+                p["walking"] == true,
+                p["biking"] == true
+            ])
+        })
+        .collect::<Vec<_>>();
     report["crashes_geojson"] = map_features(points);
+    if let Some(features) = report["crashes_geojson"]["features"].as_array_mut() {
+        for (feature, detail) in features.iter_mut().zip(details) {
+            feature["properties"]["first_crash_type"] = detail[0].clone();
+            feature["properties"]["walking"] = detail[1].clone();
+            feature["properties"]["biking"] = detail[2].clone();
+        }
+    }
     report["query_area_geojson"] = selection.query_area;
+    report["area_square_miles"] = json!(area / 2_589_988.110_336);
+    report["severity_weights"] = SEVERITY_WEIGHTS
+        .into_iter()
+        .map(|(name, weight)| (name.to_owned(), json!(weight)))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
     report["map_limit"] = json!(MAP_LIMIT);
     if let Some(object) = report.as_object_mut() {
-        object.remove("injury_counts");
-        object.remove("map_points");
+        object.remove("baseline_pdo_vehicles");
     }
     Ok(report)
+}
+
+/// The newest calendar day is usually still partial when a refresh runs, so
+/// presets end on the last complete day.
+pub fn coverage(db: &Database) -> Result<Value> {
+    row(
+        db,
+        "SELECT min(crash_date)::DATE::VARCHAR AS first_date, max(crash_date)::DATE::VARCHAR AS last_date, (max(crash_date)::DATE - 1)::VARCHAR AS last_full_date FROM crashes",
+        &[],
+    )
+}
+
+/// Stored places as `(id, geometry)` rows, for either uploaded or native layers.
+fn place_rows(db: &Database, place_type: &str) -> Result<(String, Vec<Value>)> {
+    if let Some(id) = layer_id(place_type)? {
+        layer(db, id)?;
+        return Ok((
+            "SELECT id::VARCHAR AS id, geometry FROM spatial_layer_features WHERE layer_id=$1"
+                .to_owned(),
+            vec![json!(id)],
+        ));
+    }
+    let (table, key, _, _) = native(place_type)?;
+    ensure!(table_exists(db, table)?, "Unknown place type: {place_type}");
+    Ok((
+        format!("SELECT {key}::VARCHAR AS id, geometry FROM {table}"),
+        Vec::new(),
+    ))
+}
+
+fn place_names(db: &Database, place_type: &str) -> Result<BTreeMap<String, String>> {
+    Ok(places(db, place_type)?
+        .as_array()
+        .context("Invalid places")?
+        .iter()
+        .filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
+        .collect())
+}
+
+/// Lightweight boundaries for choosing a place on the map. Display only: report
+/// membership always uses the stored geometry.
+pub fn place_outlines(db: &Database, place_type: &str) -> Result<Value> {
+    let (source, params) = place_rows(db, place_type)?;
+    let names = place_names(db, place_type)?;
+    let mut features = Vec::new();
+    for r in db.query(
+        &format!("SELECT id, ST_AsGeoJSON(ST_ReducePrecision(ST_SimplifyPreserveTopology(geometry,0.0001),0.00001)) AS geometry FROM ({source}) ORDER BY id"),
+        &params,
+    )? {
+        let name = r["id"].as_str().and_then(|id| names.get(id));
+        features.push(json!({"type":"Feature","geometry":parse_json(&r["geometry"])?,"properties":{"id":r["id"],"name":name}}));
+    }
+    Ok(json!({"type":"FeatureCollection","features":features}))
+}
+
+/// Totals for every place in one layer, to rank a place against its peers.
+pub fn place_comparison(db: &Database, place_type: &str, dates: &DateRange) -> Result<Value> {
+    validate_comparison_dates(dates)?;
+    let (predicate, mut params) = date_predicate(dates)?;
+    let (source, source_params) = place_rows(db, place_type)?;
+    let mut source = source;
+    if let Some(value) = source_params.into_iter().next() {
+        let slot = bind(&mut params, value);
+        source = source.replace("$1", &slot);
+    }
+    let [(_, k), (_, a), (_, b), (_, c)] = SEVERITY_WEIGHTS;
+    let names = place_names(db, place_type)?;
+    let rows = db.query(
+        &format!(
+            "WITH areas AS MATERIALIZED ({source}), hits AS (
+                SELECT f.id, count(*) AS crashes, sum(c.k)::BIGINT AS killed, sum(c.a)::BIGINT AS serious,
+                    sum(c.o)::BIGINT AS other_injured, sum(c.score)::BIGINT AS score
+                FROM (SELECT geometry, coalesce(injuries_fatal,0) AS k, coalesce(injuries_incapacitating,0) AS a,
+                    coalesce(injuries_non_incapacitating,0)+coalesce(injuries_reported_not_evident,0) AS o,
+                    CASE WHEN coalesce(injuries_fatal,0)+coalesce(injuries_incapacitating,0)+coalesce(injuries_non_incapacitating,0)+coalesce(injuries_reported_not_evident,0)=0 THEN 1
+                    ELSE {k}*coalesce(injuries_fatal,0)+{a}*coalesce(injuries_incapacitating,0)+{b}*coalesce(injuries_non_incapacitating,0)+{c}*coalesce(injuries_reported_not_evident,0) END AS score
+                    FROM crashes WHERE geometry IS NOT NULL AND {predicate}) c
+                JOIN areas f ON ST_Contains(f.geometry,c.geometry) GROUP BY f.id)
+            SELECT p.id, ST_Area_Spheroid(p.geometry)/2589988.110336 AS area_square_miles,
+                coalesce(h.crashes,0) AS crashes, coalesce(h.killed,0) AS killed, coalesce(h.serious,0) AS serious,
+                coalesce(h.other_injured,0) AS other_injured, coalesce(h.score,0) AS score
+            FROM areas p LEFT JOIN hits h USING(id) ORDER BY p.id"
+        ),
+        &params,
+    )?;
+    Ok(json!(
+        rows.into_iter()
+            .map(|mut r| {
+                r["name"] = json!(r["id"].as_str().and_then(|id| names.get(id)));
+                r
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// Ranking joins every crash to every boundary; keep that work bounded.
+pub fn validate_comparison_dates(dates: &DateRange) -> Result<()> {
+    let (Some(start), Some(end)) = normalized_dates(dates)? else {
+        bail!(COMPARISON_RANGE_ERROR);
+    };
+    ensure!(
+        (end.date() - start.date()).num_days() < MAX_WEEKLY_DAYS,
+        COMPARISON_RANGE_ERROR
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1189,6 +1618,191 @@ mod tests {
         assert_eq!(report["monthly_trends"].as_array().unwrap().len(), 3);
         assert_eq!(report["monthly_trends"][1]["crashes"], 0);
     }
+    fn dates(start: &str, end: &str) -> DateRange {
+        DateRange {
+            start_date: Some(start.into()),
+            end_date: Some(end.into()),
+        }
+    }
+
+    #[test]
+    fn report_windows_compare_like_with_like() {
+        let now = wall_time("2026-12-20T09:00:00").unwrap();
+        let window = |start: &str, end: &str| {
+            let w = report_windows(&dates(start, end), now).unwrap();
+            let b = w.baseline.unwrap();
+            (w.weeks, b.kind, b.start.to_string(), b.end.to_string())
+        };
+        // Weekdays line up for short periods: both start on a Sunday.
+        assert_eq!(
+            window("2026-12-13", "2026-12-19"),
+            (
+                104,
+                "same_weeks_last_year",
+                "2025-12-14".into(),
+                "2025-12-20".into()
+            )
+        );
+        assert_eq!(
+            window("2025-12-20", "2026-12-19"),
+            (
+                105,
+                "same_dates_last_year",
+                "2024-12-20".into(),
+                "2025-12-19".into()
+            )
+        );
+        // A leap-day year must not overlap its own baseline.
+        assert_eq!(
+            window("2024-01-01", "2024-12-31"),
+            (
+                105,
+                "same_dates_last_year",
+                "2023-01-01".into(),
+                "2023-12-31".into()
+            )
+        );
+        let long = window("2023-01-01", "2024-12-31");
+        assert_eq!(
+            (long.1, long.2.as_str(), long.3.as_str()),
+            ("preceding_period", "2020-12-31", "2022-12-31")
+        );
+        // Open-ended reports have no baseline and no weekly series.
+        let open = report_windows(&DateRange::default(), now).unwrap();
+        assert!(open.baseline.is_none());
+        assert_eq!(open.weeks, 0);
+    }
+
+    #[test]
+    fn overlapping_spots_keep_only_the_worst() {
+        let spot =
+            |gx: i64, gy: i64, score: i64| json!({"gx":gx,"gy":gy,"x":0.0,"y":0.0,"score":score});
+        let kept = distinct_spots(vec![
+            spot(0, 0, 9),
+            spot(2, 2, 8),
+            spot(3, 0, 7),
+            spot(0, -3, 6),
+        ]);
+        let scores = kept
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["score"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(scores, vec![9, 7, 6]);
+        assert_eq!(kept[0]["longitude"], json!(GRID_ORIGIN.0));
+    }
+
+    #[test]
+    fn hexagons_grow_with_the_area() {
+        assert_eq!(hex_edge(1_000.0), 50.0);
+        assert_eq!(hex_edge(600_000_000.0), 240.0);
+        assert_eq!(hex_edge(f64::MAX), 240.0);
+    }
+
+    #[test]
+    fn severity_sections_agree_with_each_other_and_the_formula() {
+        let Some((db, _directory)) = fixture() else {
+            return;
+        };
+        // One crash each: a death with two lesser injuries, one possible injury, and no injury;
+        // then one crash in the same week a year earlier.
+        db.execute("INSERT INTO crashes (crash_record_id,crash_date,latitude,longitude,geometry,injuries_total,injuries_fatal,injuries_incapacitating,injuries_non_incapacitating,injuries_reported_not_evident,first_crash_type,street_no,street_direction,street_name,hit_and_run_i)
+            SELECT id,happened::TIMESTAMP,41.75,-87.65,ST_Point(-87.65,41.75),k+a+b+c,k,a,b,c,'PEDESTRIAN','1234','N','CLARK ST',hr
+            FROM (VALUES ('k','2025-06-10 08:00',1,1,1,0,'Y'),('c','2025-06-11 08:00',0,0,0,1,NULL),('o','2025-06-14 23:30',0,0,0,0,NULL),('old','2024-06-11 08:00',0,0,1,0,NULL)) t(id,happened,k,a,b,c,hr)",&[]).unwrap();
+        db.execute("INSERT INTO crash_people VALUES ('k','k1','2025-06-10','PEDESTRIAN','FATAL',70),('k','k2','2025-06-10','BICYCLE','INCAPACITATING INJURY',10),('k','k3','2025-06-10','DRIVER','NONINCAPACITATING INJURY',40)",&[]).unwrap();
+        let request = LocationRequest {
+            place_type: Some("layer:4".into()),
+            place_id: Some("259".into()),
+            start_date: Some("2025-06-08".into()),
+            end_date: Some("2025-06-14".into()),
+            ..Default::default()
+        };
+        let report = location_report_at(&db, &request, wall_time("2025-12-01").unwrap()).unwrap();
+        let score = 33 + 10 + 5 + 3 + 1;
+        let now = &report["summary"];
+        assert_eq!(now["score"], score);
+        assert_eq!(now["crashes"], 3);
+        assert_eq!(now["killed"], 1);
+        assert_eq!(now["serious"], 1);
+        assert_eq!(now["severe_crashes"], 1);
+        assert_eq!(now["walking_hurt"], 1);
+        assert_eq!(now["biking_severe"], 1);
+        assert_eq!(now["children_severe"], 1);
+        assert_eq!(now["seniors_hurt"], 1);
+        assert_eq!(now["hit_and_run_injury"], 1);
+        assert_eq!(report["baseline"]["start_date"], "2024-06-09");
+        assert_eq!(report["baseline"]["summary"]["score"], 5);
+        assert_eq!(report["baseline"]["summary"]["crashes"], 1);
+        let sum = |rows: &Value| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["score"].as_i64().unwrap())
+                .sum::<i64>()
+        };
+        assert_eq!(sum(&report["hex_grid"]["cells"]), score);
+        assert_eq!(sum(&report["hot_spots"]), score);
+        assert_eq!(sum(&report["corridors"]), score);
+        assert_eq!(sum(&report["crash_kinds"]), score);
+        assert_eq!(sum(&report["causes"]), score);
+        assert_eq!(report["corridors"][0]["street"], "N CLARK ST");
+        assert_eq!(report["hot_spots"][0]["streets"][0]["block"], 1200);
+        let weeks = report["weekly_trends"].as_array().unwrap();
+        assert_eq!(weeks.len(), 104);
+        assert_eq!(weeks[103]["start_date"], "2025-06-08");
+        assert_eq!(weeks[103]["end_date"], "2025-06-14");
+        assert_eq!(weeks[103]["score"], score);
+        assert_eq!(weeks[103]["walk_bike_hurt"], 2);
+        assert_eq!(weeks[51]["score"], 5);
+        let severe = report["serious_crashes"].as_array().unwrap();
+        assert_eq!(severe.len(), 1);
+        assert_eq!(severe[0]["child_hurt"], true);
+        assert_eq!(severe[0]["hit_and_run"], true);
+    }
+
+    #[test]
+    fn comparison_outlines_and_coverage_describe_every_place() {
+        let Some((db, _directory)) = fixture() else {
+            return;
+        };
+        let range = dates("2024-01-01", "2024-03-31");
+        let rows = place_comparison(&db, "layer:4", &range).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        // The same crashes a report on this place counts: "a" (serious) and "d" (no injury).
+        assert_eq!(rows[0]["id"], "259");
+        assert_eq!(rows[0]["name"], "10");
+        assert_eq!(rows[0]["crashes"], 2);
+        assert_eq!(rows[0]["serious"], 1);
+        assert_eq!(rows[0]["score"], 11);
+        assert!(rows[0]["area_square_miles"].as_f64().unwrap() > 100.0);
+        assert!(place_comparison(&db, "layer:99", &range).is_err());
+
+        let outlines = place_outlines(&db, "layer:4").unwrap();
+        assert_eq!(outlines["features"].as_array().unwrap().len(), 3);
+        assert_eq!(outlines["features"][0]["properties"]["id"], "259");
+        assert_eq!(outlines["features"][0]["geometry"]["type"], "Polygon");
+
+        assert_eq!(
+            coverage(&db).unwrap(),
+            json!({"first_date":"2024-01-15","last_date":"2024-03-02","last_full_date":"2024-03-01"})
+        );
+    }
+
+    #[test]
+    fn comparison_needs_two_dates_at_most_two_years_apart() {
+        assert!(validate_comparison_dates(&dates("2024-01-01", "2025-12-31")).is_ok());
+        assert!(validate_comparison_dates(&dates("2024-01-01", "2026-01-01")).is_err());
+        assert!(
+            validate_comparison_dates(&DateRange {
+                start_date: Some("2024-01-01".into()),
+                end_date: None
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn uploaded_integer_labels_preserve_full_json_integer_precision() {
         assert_eq!(

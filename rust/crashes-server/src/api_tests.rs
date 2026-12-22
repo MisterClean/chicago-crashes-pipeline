@@ -359,6 +359,37 @@ async fn protected_operations_require_header_key_and_do_not_accept_query_credent
 }
 
 #[tokio::test]
+async fn place_comparison_outlines_and_coverage_are_public_and_validated() {
+    let Some((state, _dir)) = fixture() else {
+        return;
+    };
+    let app = api::router(state);
+    let layer = "/places/types/layer%3A4";
+    let range = "start_date=2024-01-01&end_date=2024-03-31";
+    for (path, expected) in [
+        ("/dashboard/coverage".to_owned(), StatusCode::OK),
+        (format!("{layer}/outlines"), StatusCode::OK),
+        (format!("{layer}/comparison?{range}"), StatusCode::OK),
+        (format!("{layer}/comparison"), StatusCode::BAD_REQUEST),
+        (
+            format!("{layer}/comparison?start_date=2020-01-01&end_date=2024-01-01"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/places/types/layer%3A999/outlines".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/places/types/layer%3A999/comparison?{range}"),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, body, _) = send(app.clone(), "GET", &path, Value::Null, None).await;
+        assert_eq!(status, expected, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn encoded_layer_ids_resolve_and_wrong_features_return_not_found() {
     let Some((state, _dir)) = fixture() else {
         return;

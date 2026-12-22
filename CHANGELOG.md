@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rebuild the location report around harm: a severity score, a hexagon hot spot map, ranked spots and streets, week-by-week trends, change against a matching earlier period, a comparison with every other place in the layer, and a list of fatal and serious crashes.
+- Add public `GET /dashboard/coverage`, `/places/types/{type}/outlines` and `/places/types/{type}/comparison`, and new sections in the location report response. Existing fields are unchanged.
+
 ### Changed
 
+- Reports load as soon as an area or date changes, and links carry the area and period. Presets end on the last full day of data.
+- Show the federal cost table by outcome, with direct costs separate from lost life and health.
+- Return up to 50 contributing causes per report instead of 15.
 - Replace the application backend, ingestion, scheduler, spatial processing, exports and recovery with Rust, DuckDB 2.0.0 and SQLite.
 - Retain the Next.js dashboard and embed a safe administration UI with a shared proxy path.
 - Consolidate background work into one backend owner and replica, with bounded SQL, queue, source, export and conversion resources.

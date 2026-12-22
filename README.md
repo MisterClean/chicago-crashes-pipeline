@@ -1,6 +1,6 @@
 # Chicago Traffic Crash Data Pipeline
 
-Explore Chicago traffic crashes on an interactive dashboard, compare injuries and fatalities over time, and generate location reports for uploaded administrative boundaries or a radius on the map.
+Explore Chicago traffic crashes on an interactive dashboard, compare injuries and fatalities over time, and generate location reports for uploaded boundaries such as wards and school areas, a radius, or a shape drawn on the map.
 
 The application uses **Rust**, **DuckDB 2.0.0**, **SQLite**, and **Next.js**. One backend process handles the API, portal ingestion, scheduled jobs, spatial uploads, exports, and recovery. It is designed for modest traffic and daily data updates, with bounded memory and disk use.
 

@@ -2,32 +2,98 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Harm runs light to dark on light pages and dark to light on dark ones, so the
+   worst outcome always has the most contrast. Gray means no reported injury. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: light;
+  --page: #ffffff;
+  --panel: #f3f4f6;
+  --ink: #14181d;
+  --muted: #59626c;
+  --rule: #e0e3e7;
+  --rule-strong: #aeb5bd;
+  --action: #0b57a4;
+  --killed: #64101c;
+  --serious: #b8322f;
+  --injured: #f2a184;
+  --none: #a4acb5;
+  --bar: #4a5663;
+  --better: #1c6b3a;
+  --worse: #a8231f;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    color-scheme: dark;
+    --page: #14181d;
+    --panel: #1e242b;
+    --ink: #eef1f4;
+    --muted: #a3acb6;
+    --rule: #2f3740;
+    --rule-strong: #5c6670;
+    --action: #7db8f2;
+    --killed: #ffc9a3;
+    --serious: #ea7350;
+    --injured: #8a352c;
+    --none: #5c6570;
+    --bar: #a9b4bf;
+    --better: #74c791;
+    --worse: #ff9c86;
   }
 }
 
 body {
-  color: var(--foreground);
-  background: var(--background);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
+  color: var(--ink);
+  background: var(--page);
 }
 
-/* MapLibre GL overrides */
-.maplibregl-map {
-  font-family: inherit;
+@layer components {
+  .field {
+    @apply h-10 rounded border border-strong bg-page px-3 text-[15px] text-ink disabled:opacity-50;
+  }
+  .button {
+    @apply inline-flex h-10 items-center justify-center rounded border border-strong bg-page px-3 text-[15px] font-medium text-ink hover:bg-panel disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .link {
+    @apply text-action underline decoration-1 underline-offset-2 hover:decoration-2;
+  }
+  .th {
+    @apply border-b border-strong py-2 pl-3 text-right align-bottom text-sm font-medium text-muted first:pl-0 first:text-left;
+  }
+  .td {
+    @apply border-b border-rule py-2 pl-3 text-right align-top tabular-nums first:pl-0 first:text-left;
+  }
 }
 
+:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+}
+
+.maplibregl-map { font-family: inherit; }
 .maplibregl-popup-content {
-  padding: 12px 16px;
-  border-radius: 8px;
-  box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);
+  background: var(--page) !important;
+  color: var(--ink);
+  border-radius: 4px;
+  padding: 10px 12px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+}
+.maplibregl-popup-anchor-bottom .maplibregl-popup-tip { border-top-color: var(--page) !important; }
+.maplibregl-popup-anchor-top .maplibregl-popup-tip { border-bottom-color: var(--page) !important; }
+.maplibregl-popup-anchor-left .maplibregl-popup-tip { border-right-color: var(--page) !important; }
+.maplibregl-popup-anchor-right .maplibregl-popup-tip { border-left-color: var(--page) !important; }
+
+.maplibregl-ctrl-group { background: var(--page) !important; }
+.maplibregl-ctrl-group button + button { border-top-color: var(--rule) !important; }
+@media (prefers-color-scheme: dark) {
+  .maplibregl-ctrl-group .maplibregl-ctrl-icon { filter: invert(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+
+@media print {
+  .no-print { display: none !important; }
+  section { break-inside: avoid; }
 }
